@@ -1,0 +1,629 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "GoBanking Transaction Management System API",
+    "version": "1.0.0",
+    "description": "Enterprise Banking Transaction Management REST API built with Go, Gin, and pgx/v5 over PostgreSQL. All monetary values use exact 64-bit integer minor units (e.g. cents for USD) alongside deterministic formatted decimal strings—never floating-point numbers."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:8080",
+      "description": "Local / Docker Compose API Server"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "parameters": {
+      "IdempotencyKeyHeader": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "Unique client-generated key (e.g. UUIDv4, max 128 chars) preventing duplicate transaction execution.",
+        "schema": { "type": "string", "maxLength": 128 }
+      }
+    },
+    "schemas": {
+      "ErrorEnvelope": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string", "example": "INSUFFICIENT_FUNDS" },
+              "message": { "type": "string" },
+              "details": { "type": "object" },
+              "request_id": { "type": "string" }
+            }
+          }
+        }
+      },
+      "User": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "email": { "type": "string", "format": "email" },
+          "full_name": { "type": "string" },
+          "role": { "type": "string", "enum": ["ADMIN", "TELLER", "CUSTOMER"] },
+          "is_active": { "type": "boolean" },
+          "customer_id": { "type": "string", "format": "uuid" },
+          "last_login_at": { "type": "string", "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "Customer": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "user_id": { "type": "string", "format": "uuid" },
+          "customer_number": { "type": "string", "example": "CUST-2026-8F4A9C1B" },
+          "first_name": { "type": "string" },
+          "last_name": { "type": "string" },
+          "email": { "type": "string", "format": "email" },
+          "phone": { "type": "string" },
+          "address": { "type": "string" },
+          "kyc_status": { "type": "string", "enum": ["PENDING", "VERIFIED", "REJECTED"] },
+          "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "CLOSED"] },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "Account": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "customer_id": { "type": "string", "format": "uuid" },
+          "customer_name": { "type": "string" },
+          "customer_number": { "type": "string" },
+          "account_number": { "type": "string", "example": "BK-482910374625" },
+          "account_type": { "type": "string", "enum": ["CHECKING", "SAVINGS", "BUSINESS"] },
+          "currency": { "type": "string", "example": "USD" },
+          "balance_minor": { "type": "integer", "format": "int64", "example": 250000 },
+          "balance_formatted": { "type": "string", "example": "2500.00" },
+          "status": { "type": "string", "enum": ["ACTIVE", "FROZEN", "CLOSED"] },
+          "version": { "type": "integer", "format": "int64" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "Transaction": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "reference_number": { "type": "string", "example": "TXN-20261230-3F8A1C9E2B" },
+          "idempotency_key": { "type": "string" },
+          "type": { "type": "string", "enum": ["DEPOSIT", "WITHDRAWAL", "TRANSFER"] },
+          "status": { "type": "string", "enum": ["COMPLETED", "FAILED", "REVERSED"] },
+          "source_account_id": { "type": "string", "format": "uuid" },
+          "source_account_number": { "type": "string" },
+          "destination_account_id": { "type": "string", "format": "uuid" },
+          "destination_account_number": { "type": "string" },
+          "amount_minor": { "type": "integer", "format": "int64", "example": 12550 },
+          "amount_formatted": { "type": "string", "example": "125.50" },
+          "currency": { "type": "string", "example": "USD" },
+          "description": { "type": "string" },
+          "initiated_by": { "type": "string", "format": "uuid" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": ["System"],
+        "summary": "Liveness probe",
+        "responses": { "200": { "description": "Service is alive" } }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": ["System"],
+        "summary": "PostgreSQL readiness probe",
+        "responses": {
+          "200": { "description": "Database connection pool is healthy" },
+          "503": { "description": "Database unreachable" }
+        }
+      }
+    },
+    "/api/v1/auth/register": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Self-register a new CUSTOMER user and linked customer profile",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password", "first_name", "last_name", "phone"],
+                "properties": {
+                  "email": { "type": "string", "format": "email" },
+                  "password": { "type": "string", "minLength": 8 },
+                  "first_name": { "type": "string" },
+                  "last_name": { "type": "string" },
+                  "phone": { "type": "string" },
+                  "address": { "type": "string" },
+                  "date_of_birth": { "type": "string", "example": "1992-05-14" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Registered and JWT issued" },
+          "400": { "description": "Validation error" },
+          "409": { "description": "Email already registered" }
+        }
+      }
+    },
+    "/api/v1/auth/login": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Authenticate user and obtain Bearer JWT",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password"],
+                "properties": {
+                  "email": { "type": "string", "example": "admin@gobanking.local" },
+                  "password": { "type": "string", "example": "Admin@123456" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "JWT issued" },
+          "401": { "description": "Invalid credentials" },
+          "403": { "description": "Deactivated account" }
+        }
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "tags": ["Auth"],
+        "summary": "Get current authenticated user",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "User details" } }
+      }
+    },
+    "/api/v1/users": {
+      "get": {
+        "tags": ["Users (Admin)"],
+        "summary": "List users with optional role/status/search filters",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "role", "in": "query", "schema": { "type": "string", "enum": ["ADMIN", "TELLER", "CUSTOMER"] } },
+          { "name": "is_active", "in": "query", "schema": { "type": "boolean" } },
+          { "name": "search", "in": "query", "schema": { "type": "string" } },
+          { "name": "page", "in": "query", "schema": { "type": "integer", "default": 1 } },
+          { "name": "page_size", "in": "query", "schema": { "type": "integer", "default": 20 } }
+        ],
+        "responses": { "200": { "description": "Paginated users" }, "403": { "description": "Admin role required" } }
+      },
+      "post": {
+        "tags": ["Users (Admin)"],
+        "summary": "Provision a TELLER or ADMIN staff account",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password", "full_name", "role"],
+                "properties": {
+                  "email": { "type": "string" },
+                  "password": { "type": "string" },
+                  "full_name": { "type": "string" },
+                  "role": { "type": "string", "enum": ["ADMIN", "TELLER"] }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "201": { "description": "Staff user created" } }
+      }
+    },
+    "/api/v1/users/{id}/status": {
+      "patch": {
+        "tags": ["Users (Admin)"],
+        "summary": "Activate or deactivate a user account",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "properties": { "is_active": { "type": "boolean" } } } } }
+        },
+        "responses": { "200": { "description": "Updated user" } }
+      }
+    },
+    "/api/v1/customers": {
+      "get": {
+        "tags": ["Customers"],
+        "summary": "List and search banking customers (ADMIN/TELLER)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "kyc_status", "in": "query", "schema": { "type": "string", "enum": ["PENDING", "VERIFIED", "REJECTED"] } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "CLOSED"] } },
+          { "name": "search", "in": "query", "schema": { "type": "string" } },
+          { "name": "page", "in": "query", "schema": { "type": "integer" } },
+          { "name": "page_size", "in": "query", "schema": { "type": "integer" } }
+        ],
+        "responses": { "200": { "description": "Paginated customers" } }
+      },
+      "post": {
+        "tags": ["Customers"],
+        "summary": "Onboard a new customer profile (ADMIN/TELLER)",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["first_name", "last_name", "email", "phone"],
+                "properties": {
+                  "first_name": { "type": "string" },
+                  "last_name": { "type": "string" },
+                  "email": { "type": "string" },
+                  "phone": { "type": "string" },
+                  "address": { "type": "string" },
+                  "date_of_birth": { "type": "string" },
+                  "kyc_status": { "type": "string", "enum": ["PENDING", "VERIFIED", "REJECTED"] }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "201": { "description": "Customer created" } }
+      }
+    },
+    "/api/v1/customers/me": {
+      "get": {
+        "tags": ["Customers"],
+        "summary": "Get own customer profile",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Customer profile" } }
+      },
+      "put": {
+        "tags": ["Customers"],
+        "summary": "Update own contact details",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["phone"],
+                "properties": { "phone": { "type": "string" }, "address": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Updated profile" } }
+      }
+    },
+    "/api/v1/customers/{id}": {
+      "get": {
+        "tags": ["Customers"],
+        "summary": "Get customer details by ID",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Customer details" } }
+      },
+      "put": {
+        "tags": ["Customers"],
+        "summary": "Update customer profile (ADMIN/TELLER)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Customer updated" } }
+      }
+    },
+    "/api/v1/customers/{id}/kyc": {
+      "patch": {
+        "tags": ["Customers"],
+        "summary": "Verify or reject customer KYC status (ADMIN/TELLER)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["kyc_status"],
+                "properties": {
+                  "kyc_status": { "type": "string", "enum": ["PENDING", "VERIFIED", "REJECTED"] },
+                  "notes": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "KYC updated" } }
+      }
+    },
+    "/api/v1/accounts": {
+      "get": {
+        "tags": ["Accounts"],
+        "summary": "List bank accounts (all for staff, own accounts for CUSTOMER)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "customer_id", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "account_type", "in": "query", "schema": { "type": "string", "enum": ["CHECKING", "SAVINGS", "BUSINESS"] } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["ACTIVE", "FROZEN", "CLOSED"] } },
+          { "name": "search", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Paginated bank accounts" } }
+      },
+      "post": {
+        "tags": ["Accounts"],
+        "summary": "Open a new bank account (requires VERIFIED KYC)",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["account_type"],
+                "properties": {
+                  "customer_id": { "type": "string", "format": "uuid" },
+                  "account_type": { "type": "string", "enum": ["CHECKING", "SAVINGS", "BUSINESS"] },
+                  "currency": { "type": "string", "default": "USD" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Account opened" },
+          "422": { "description": "Customer KYC verification required" }
+        }
+      }
+    },
+    "/api/v1/accounts/{id}": {
+      "get": {
+        "tags": ["Accounts"],
+        "summary": "Get account details",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Account details" } }
+      }
+    },
+    "/api/v1/accounts/{id}/balance": {
+      "get": {
+        "tags": ["Accounts"],
+        "summary": "Get real-time integer minor-unit balance and double-entry ledger reconciliation status",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Balance and ledger reconciliation proof" } }
+      }
+    },
+    "/api/v1/accounts/{id}/status": {
+      "patch": {
+        "tags": ["Accounts"],
+        "summary": "Freeze, unfreeze, or close a zero-balance account (ADMIN/TELLER)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                  "status": { "type": "string", "enum": ["ACTIVE", "FROZEN", "CLOSED"] },
+                  "reason": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Account status updated" },
+          "409": { "description": "Non-zero balance prevents closing" }
+        }
+      }
+    },
+    "/api/v1/accounts/{id}/transactions": {
+      "get": {
+        "tags": ["Transactions"],
+        "summary": "List transactions involving a specific bank account",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Paginated account transactions" } }
+      }
+    },
+    "/api/v1/accounts/{id}/ledger": {
+      "get": {
+        "tags": ["Transactions"],
+        "summary": "List immutable per-account DEBIT/CREDIT ledger entries with before/after balances",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Paginated ledger entries" } }
+      }
+    },
+    "/api/v1/transactions/deposit": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Execute an atomic idempotent deposit",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKeyHeader" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "account_id": { "type": "string", "format": "uuid" },
+                  "account_number": { "type": "string", "example": "BK-100000000001" },
+                  "amount_minor": { "type": "integer", "format": "int64", "example": 50000 },
+                  "amount": { "type": "string", "example": "500.00" },
+                  "currency": { "type": "string", "example": "USD" },
+                  "description": { "type": "string", "example": "Cash deposit" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Deposit completed (or replayed if X-Idempotent-Replayed is true)" },
+          "409": { "description": "Idempotency key reused with different payload" },
+          "422": { "description": "Account frozen/closed or currency mismatch" }
+        }
+      }
+    },
+    "/api/v1/transactions/withdrawal": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Execute an atomic idempotent withdrawal with negative-balance prevention",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKeyHeader" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "account_id": { "type": "string", "format": "uuid" },
+                  "account_number": { "type": "string" },
+                  "amount_minor": { "type": "integer", "format": "int64", "example": 10000 },
+                  "amount": { "type": "string", "example": "100.00" },
+                  "currency": { "type": "string", "example": "USD" },
+                  "description": { "type": "string", "example": "ATM withdrawal" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Withdrawal completed" },
+          "422": { "description": "Insufficient funds or inactive account" }
+        }
+      }
+    },
+    "/api/v1/transactions/transfer": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Execute a deadlock-free PostgreSQL ACID fund transfer between two accounts",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKeyHeader" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "source_account_id": { "type": "string", "format": "uuid" },
+                  "source_account_number": { "type": "string" },
+                  "destination_account_id": { "type": "string", "format": "uuid" },
+                  "destination_account_number": { "type": "string" },
+                  "amount_minor": { "type": "integer", "format": "int64", "example": 25000 },
+                  "amount": { "type": "string", "example": "250.00" },
+                  "currency": { "type": "string", "example": "USD" },
+                  "description": { "type": "string", "example": "Invoice settlement" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Transfer completed atomically" },
+          "409": { "description": "Idempotency conflict" },
+          "422": { "description": "Insufficient funds, same account, currency mismatch, or inactive account" }
+        }
+      }
+    },
+    "/api/v1/transactions": {
+      "get": {
+        "tags": ["Transactions"],
+        "summary": "Query paginated and filterable transaction history",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "account_id", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "type", "in": "query", "schema": { "type": "string", "enum": ["DEPOSIT", "WITHDRAWAL", "TRANSFER"] } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["COMPLETED", "FAILED", "REVERSED"] } },
+          { "name": "from", "in": "query", "schema": { "type": "string", "example": "2026-12-01" } },
+          { "name": "to", "in": "query", "schema": { "type": "string", "example": "2026-12-31" } },
+          { "name": "search", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Paginated transactions" } }
+      }
+    },
+    "/api/v1/transactions/{id}": {
+      "get": {
+        "tags": ["Transactions"],
+        "summary": "Get transaction receipt and scoped ledger entries",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Transaction details" } }
+      }
+    },
+    "/api/v1/dashboard/summary": {
+      "get": {
+        "tags": ["Dashboard & Reports"],
+        "summary": "Role-tailored KPI dashboard summary, daily volume trend, and recent transactions",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "currency", "in": "query", "schema": { "type": "string", "default": "USD" } },
+          { "name": "days", "in": "query", "schema": { "type": "integer", "default": 14 } }
+        ],
+        "responses": { "200": { "description": "Dashboard summary" } }
+      }
+    },
+    "/api/v1/reports/daily-volume": {
+      "get": {
+        "tags": ["Dashboard & Reports"],
+        "summary": "Contiguous daily transaction volume time-series report",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "currency", "in": "query", "schema": { "type": "string", "default": "USD" } },
+          { "name": "from", "in": "query", "schema": { "type": "string", "example": "2026-12-15" } },
+          { "name": "to", "in": "query", "schema": { "type": "string", "example": "2026-12-30" } }
+        ],
+        "responses": { "200": { "description": "Daily volume series" } }
+      }
+    },
+    "/api/v1/reports/account-statement/{accountId}": {
+      "get": {
+        "tags": ["Dashboard & Reports"],
+        "summary": "Generate an itemized opening/closing balance account statement",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "accountId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "from", "in": "query", "schema": { "type": "string" } },
+          { "name": "to", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Account statement" } }
+      }
+    },
+    "/api/v1/audit-logs": {
+      "get": {
+        "tags": ["Audit Logs (Admin)"],
+        "summary": "Query immutable security and transaction audit history",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "actor_user_id", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "entity_type", "in": "query", "schema": { "type": "string", "enum": ["USER", "CUSTOMER", "ACCOUNT", "TRANSACTION"] } },
+          { "name": "entity_id", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "action", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Paginated immutable audit logs" } }
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "go.goroot": "${workspaceFolder}/.dev/go",
+  "go.gopath": "${workspaceFolder}/.dev/gopath",
+  "terminal.integrated.env.windows": {
+    "GOROOT": "${workspaceFolder}\\.dev\\go",
+    "GOPATH": "${workspaceFolder}\\.dev\\gopath",
+    "GOCACHE": "${workspaceFolder}\\.dev\\gocache",
+    "PATH": "${workspaceFolder}\\.dev\\go\\bin;${workspaceFolder}\\.dev\\gopath\\bin;C:\\Program Files\\PostgreSQL\\18\\bin;${env:PATH}"
+  }
+}

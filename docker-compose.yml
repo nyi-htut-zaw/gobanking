@@ -1,0 +1,80 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gobanking-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-admin}
+      POSTGRES_DB: ${POSTGRES_DB:-gobanking}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-banking_user} -d ${POSTGRES_DB:-gobanking}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: gobanking-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      HTTP_PORT: "8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-admin}@postgres:5432/${POSTGRES_DB:-gobanking}?sslmode=disable
+      DB_MAX_CONNS: "25"
+      DB_MIN_CONNS: "4"
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-prod-gobanking-hmac-secret-key-2026}
+      JWT_ISSUER: gobanking-api
+      JWT_EXPIRY: 8h
+      CORS_ALLOWED_ORIGINS: http://localhost:3000,http://localhost:5173
+      AUTO_MIGRATE: "true"
+      AUTO_SEED: ${AUTO_SEED:-true}
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: gobanking-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+
+  backend-test:
+    image: golang:1.23-bookworm
+    profiles: ["test"]
+    working_dir: /workspace/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: test
+      TEST_DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-admin}@postgres:5432/${POSTGRES_DB:-gobanking}?sslmode=disable
+    volumes:
+      - ./backend:/workspace/backend
+      - gomod_cache:/go/pkg/mod
+      - gobuild_cache:/root/.cache/go-build
+    command: ["sh", "-c", "go test -v -race -count=1 ./..."]
+
+volumes:
+  postgres_data:
+  gomod_cache:
+  gobuild_cache:
